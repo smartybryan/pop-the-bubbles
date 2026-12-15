@@ -1,14 +1,14 @@
 /* --------------------------------------------------------------------------
  * The recording page. Walks through every phrase in phrases.js, records a
- * take of each, cleans it up, and commits the lot to GitHub in one go.
+ * take of each, cleans it up, and saves the lot to the game's server in one go.
  *
  *   record   MediaRecorder, in whatever format this browser makes
  *   clean    decode, mix to mono at 44.1 kHz, trim the silence off both ends,
  *            level the volume, fade the edges (see cleanTake)
  *   encode   mp3 with lamejs, so every browser can play every clip
  *   keep     in IndexedDB as a draft, so a session can stop and pick up later
- *   send     one commit through the GitHub API: the clips plus an updated
- *            voice/index.json (see sendToGitHub)
+ *   send     one upload to the server, which saves the clips and updates
+ *            voice/index.json (see sendToServer; the server is main.go)
  * ----------------------------------------------------------------------- */
 
 'use strict';
@@ -18,8 +18,6 @@ const $ = id => document.getElementById(id);
 const RATE = 44100;
 const KBPS = 64;          // mono speech: ~8 KB a second, and sounds fine
 const MAX_TAKE_MS = 12000;
-const DEFAULT_REPO = 'smartybryan/pop-the-bubbles';
-const SETUP_KEY = 'popBubbles.recorder';
 
 const state = {
   current: 0,               // index into PHRASES
@@ -28,7 +26,6 @@ const state = {
   recording: null,          // { recorder, chunks, timer } while recording
   stream: null,             // the microphone, kept open between takes
   playing: null,
-  blobShas: new Map(),      // id -> sha of a blob already uploaded, for a retry
 };
 
 let audio = null;
@@ -130,7 +127,6 @@ async function finishTake(raw) {
     }
     const draft = { id: phrase.id, blob: encodeMp3(samples), duration: samples.length / RATE };
     state.drafts.set(draft.id, draft);
-    state.blobShas.delete(draft.id);
     await db.put(draft);
     render();
     playDraft();
@@ -245,189 +241,109 @@ async function playDraft() {
       const res = await fetch(`voice/${phrase.id}.mp3?v=${version}`);
       if (!res.ok) throw new Error(res.status);
       await playBlob(await res.blob());
-      setStudioState('This is the one on GitHub.');
+      setStudioState('This is the saved one.');
     } catch (e) {
-      // just sent: GitHub Pages takes a minute or two to publish it
-      setStudioState("It's on GitHub, but the site hasn't published it yet. Try again in a minute.");
+      setStudioState("Couldn't play the saved one. Check the connection and try again.", 'bad');
     }
   }
 }
 
 
-/* ----------------------------------------------------------------- GitHub */
+/* ----------------------------------------------------------------- server */
 
-function loadSetup() {
-  let saved = {};
-  try { saved = JSON.parse(localStorage.getItem(SETUP_KEY)) || {}; } catch (e) {}
-  // on GitHub Pages the address says which repo this is: owner.github.io/repo/
-  const m = location.hostname.match(/^([^.]+)\.github\.io$/);
-  const fromSite = m && location.pathname.split('/')[1] ? `${m[1]}/${location.pathname.split('/')[1]}` : '';
-  return { repo: saved.repo || fromSite || DEFAULT_REPO, branch: saved.branch || 'main', token: saved.token || '' };
-}
+// What the server says about this device. server is false when the page
+// isn't on the game's server (opened off disk, or an old static copy).
+const session = { server: false, signedIn: false };
 
-let setup = loadSetup();
-
-function saveSetup() {
-  try { localStorage.setItem(SETUP_KEY, JSON.stringify(setup)); } catch (e) {}
-}
-
-async function gh(path, { method = 'GET', body } = {}) {
-  const res = await fetch(`https://api.github.com/repos/${setup.repo}${path}`, {
+async function api(path, { method = 'GET', body, json } = {}) {
+  const res = await fetch(path, {
     method,
-    headers: {
-      Authorization: `Bearer ${setup.token}`,
-      Accept: 'application/vnd.github+json',
-      'X-GitHub-Api-Version': '2022-11-28',
-      ...(body ? { 'Content-Type': 'application/json' } : {}),
-    },
-    body: body ? JSON.stringify(body) : undefined,
+    credentials: 'same-origin',
+    cache: 'no-store',
+    headers: { 'X-Pop': '1', ...(json ? { 'Content-Type': 'application/json' } : {}) },
+    body: json ? JSON.stringify(json) : body,
   });
+  const info = await res.json().catch(() => ({}));
   if (!res.ok) {
-    const info = await res.json().catch(() => ({}));
-    const err = new Error(info.message || res.statusText);
+    const err = new Error(info.error || res.statusText || 'no answer');
     err.status = res.status;
     throw err;
   }
-  return res.json();
+  return info;
 }
 
 function explain(e) {
-  if (e.status === 401) return 'GitHub turned the token down. It may have expired; make a new one.';
-  if (e.status === 403) return "The token can't write to this repo. It needs Contents: Read and write.";
-  if (e.status === 404) return "GitHub can't find that repo (or the token can't see it). Check the name.";
-  return `GitHub said: ${e.message}`;
+  if (e.status === 401) return 'This device is signed out. Sign in (top of the page) and send again.';
+  if (e.status === 413) return 'That was too much at once. Try sending fewer.';
+  if (!e.status) return "Couldn't reach the server. Check the connection and try again.";
+  return `The server said: ${e.message}`;
 }
 
-const base64 = blob => new Promise((ok, fail) => {
-  const reader = new FileReader();
-  reader.onload = () => ok(reader.result.split(',')[1]);
-  reader.onerror = () => fail(reader.error);
-  reader.readAsDataURL(blob);
-});
-
-// The index as it is in the repo right now -- the published site can lag
-// behind a commit by a minute or two.
-async function repoIndex() {
+async function checkSession() {
   try {
-    const file = await gh(`/contents/voice/index.json?ref=${encodeURIComponent(setup.branch)}`);
-    return JSON.parse(atob(file.content.replace(/\s/g, '')));
+    const me = await api('api/me');
+    session.server = true;
+    session.signedIn = !!me.signedIn;
   } catch (e) {
-    if (e.status === 404) return {};
-    throw e;
+    session.server = false;
+    session.signedIn = false;
   }
 }
 
-/* One commit for everything, through the Git Data API: upload each clip as a
- * blob, make a tree of them on top of the branch's tree, commit it, and move
- * the branch to the new commit. One commit means one Pages rebuild.
- *
- * Each clip's version in voice/index.json is the start of its blob sha, which
- * is a hash of its contents: a new take gets a new version, so the game
- * fetches it fresh instead of out of a cache. */
-async function sendToGitHub() {
+async function signIn() {
+  const password = $('pw').value;
+  if (!password) { showMessage('pw-message', 'Type the password first.'); return; }
+  showMessage('pw-message', 'Checking…');
+  try {
+    await api('api/login', { method: 'POST', json: { password } });
+    session.signedIn = true;
+    $('pw').value = '';
+    showMessage('pw-message', 'Signed in. This device can save recordings for a year.', 'good');
+  } catch (e) {
+    showMessage('pw-message', e.status ? e.message : explain(e), 'bad');
+  }
+  renderSetup();
+  render();
+}
+
+async function signOut() {
+  try { await api('api/logout', { method: 'POST' }); } catch (e) {}
+  session.signedIn = false;
+  showMessage('pw-message', 'Signed out on this device.');
+  renderSetup();
+  render();
+}
+
+/* Everything in one upload. The server saves each clip, gives it a version
+ * (the start of a hash of its contents, so a new take gets past a
+ * home-screen cache), and answers with the new voice/index.json. The game
+ * uses the new takes the next time it's opened. */
+async function sendToServer() {
   const drafts = [...state.drafts.values()];
-  if (!drafts.length || !setup.token) return;
+  if (!drafts.length || !session.signedIn) return;
   setSending(true, `Sending ${drafts.length}…`);
 
+  const form = new FormData();
+  for (const draft of drafts) form.append(draft.id, draft.blob, `${draft.id}.mp3`);
   try {
-    for (let attempt = 1; ; attempt++) {
-      const ref = await gh(`/git/ref/heads/${encodeURIComponent(setup.branch)}`);
-      const head = ref.object.sha;
-      const commit = await gh(`/git/commits/${head}`);
-      const index = await repoIndex();
-
-      const tree = [];
-      let done = 0;
-      for (const draft of drafts) {
-        let sha = state.blobShas.get(draft.id);
-        if (!sha) {
-          sha = (await gh('/git/blobs', {
-            method: 'POST', body: { content: await base64(draft.blob), encoding: 'base64' },
-          })).sha;
-          state.blobShas.set(draft.id, sha);
-        }
-        tree.push({ path: `voice/${draft.id}.mp3`, mode: '100644', type: 'blob', sha });
-        index[draft.id] = sha.slice(0, 10);
-        setSending(true, `Uploading ${++done} of ${drafts.length}…`);
-      }
-      const sorted = Object.fromEntries(Object.entries(index).sort(([a], [b]) => a.localeCompare(b)));
-      tree.push({ path: 'voice/index.json', mode: '100644', type: 'blob', content: `${JSON.stringify(sorted, null, 1)}\n` });
-
-      const newTree = await gh('/git/trees', { method: 'POST', body: { base_tree: commit.tree.sha, tree } });
-      const message = drafts.length === 1
-        ? `Record voice clip: ${drafts[0].id}`
-        : `Record ${drafts.length} voice clips\n\n${drafts.map(d => d.id).join('\n')}`;
-      const newCommit = await gh('/git/commits', {
-        method: 'POST', body: { message, tree: newTree.sha, parents: [head] },
-      });
-      try {
-        await gh(`/git/refs/heads/${encodeURIComponent(setup.branch)}`, {
-          method: 'PATCH', body: { sha: newCommit.sha },
-        });
-      } catch (e) {
-        // someone pushed in the meantime: build on top of theirs instead
-        if (e.status === 422 && attempt < 3) continue;
-        throw e;
-      }
-
-      state.published = sorted;
-      for (const draft of drafts) {
-        state.drafts.delete(draft.id);
-        state.blobShas.delete(draft.id);
-        await db.remove(draft.id);
-      }
-      render();
-      setSending(false, `Sent ${drafts.length}. The game picks them up once GitHub Pages republishes, in a minute or two.`, 'good');
-      return;
+    const result = await api('api/voice', { method: 'POST', body: form });
+    state.published = result.index;
+    for (const draft of drafts) {
+      state.drafts.delete(draft.id);
+      await db.remove(draft.id);
     }
+    render();
+    setSending(false, `Saved ${drafts.length}. The game uses them the next time it's opened.`, 'good');
   } catch (e) {
+    if (e.status === 401) { session.signedIn = false; renderSetup(); }
     setSending(false, explain(e), 'bad');
   }
 }
 
 function setSending(busy, text, kind = '') {
-  $('send').disabled = busy || !state.drafts.size || !setup.token;
-  $('send').textContent = busy ? 'Sending…' : 'Send to GitHub';
+  $('send').disabled = busy || !state.drafts.size || !session.signedIn;
+  $('send').textContent = busy ? 'Sending…' : 'Save to the server';
   showMessage('send-message', text, kind);
-}
-
-async function checkSetup() {
-  setup = {
-    repo: $('gh-repo').value.trim() || DEFAULT_REPO,
-    branch: $('gh-branch').value.trim() || 'main',
-    token: $('gh-token').value.trim(),
-  };
-  saveSetup();
-  renderSetup();
-  if (!setup.token) {
-    showMessage('gh-message', 'Saved. Add a token to be able to send.');
-    return;
-  }
-  showMessage('gh-message', 'Checking…');
-  try {
-    const repo = await gh('');
-    if (!repo.permissions || !repo.permissions.push) throw Object.assign(new Error('no push'), { status: 403 });
-  } catch (e) {
-    showMessage('gh-message', explain(e), 'bad');
-    return;
-  }
-  try {
-    await gh(`/git/ref/heads/${encodeURIComponent(setup.branch)}`);
-    state.published = await repoIndex();
-  } catch (e) {
-    showMessage('gh-message', e.status === 404 ? `Can't find a branch called ${setup.branch}.` : explain(e), 'bad');
-    return;
-  }
-  render();
-  showMessage('gh-message', `All set: this page can send to ${setup.repo} (${setup.branch}).`, 'good');
-}
-
-function forgetToken() {
-  setup.token = '';
-  saveSetup();
-  $('gh-token').value = '';
-  renderSetup();
-  showMessage('gh-message', 'Token removed from this browser.');
 }
 
 
@@ -445,12 +361,14 @@ function setStudioState(text, kind = '') {
 }
 
 function renderSetup() {
-  $('gh-repo').value = setup.repo;
-  $('gh-branch').value = setup.branch;
-  $('gh-token').value = setup.token;
-  $('setup-status').textContent = setup.token
-    ? `GitHub: sending to ${setup.repo} (${setup.branch})`
-    : 'GitHub: not set up yet -- tap here';
+  $('setup-status').textContent = !session.server
+    ? "Saving: this copy of the game can't save recordings"
+    : session.signedIn ? 'Saving: signed in on this device' : 'Saving: signed out -- tap here to sign in';
+  $('pw-signin').disabled = !session.server;
+  $('pw-signout').disabled = !session.server || !session.signedIn;
+  if (!session.server) {
+    showMessage('pw-message', "Recordings can only be saved from the game's own server. Takes are still kept on this device.");
+  }
 }
 
 function render() {
@@ -467,16 +385,18 @@ function render() {
   $('btn-play').disabled = !hasDraft && !hasPublished;
   $('btn-discard').disabled = !hasDraft;
   if (!state.recording) {
-    setStudioState(hasDraft ? 'New take, waiting to send.' : hasPublished ? 'On GitHub. Record again to replace it.' : 'Not recorded yet.');
+    setStudioState(hasDraft ? 'New take, waiting to send.' : hasPublished ? 'Saved. Record again to replace it.' : 'Not recorded yet.');
   }
 
   const done = PHRASES.filter(p => state.drafts.has(p.id) || state.published[p.id]).length;
   $('summary-text').innerHTML =
     `<b>${done}</b> of ${PHRASES.length} recorded` +
     (state.drafts.size ? ` · <b>${state.drafts.size}</b> waiting to send` : '');
-  $('send').disabled = !state.drafts.size || !setup.token;
-  if (state.drafts.size && !setup.token) {
-    showMessage('send-message', 'Set up GitHub (top of the page) to send these.');
+  $('send').disabled = !state.drafts.size || !session.signedIn;
+  if (state.drafts.size && !session.signedIn) {
+    showMessage('send-message', session.server
+      ? 'Sign in (top of the page) to save these.'
+      : "These can't be saved from here; open the recording page on the game's server.");
   }
 
   for (const el of document.querySelectorAll('.check-item')) {
@@ -529,7 +449,6 @@ async function discard() {
   const id = PHRASES[state.current].id;
   stopPlaying();
   state.drafts.delete(id);
-  state.blobShas.delete(id);
   await db.remove(id);
   render();
 }
@@ -543,9 +462,10 @@ $('btn-prev').addEventListener('click', () => select(state.current - 1));
 $('btn-next').addEventListener('click', () => select(state.current + 1));
 $('btn-next-missing').addEventListener('click', nextMissing);
 $('btn-discard').addEventListener('click', discard);
-$('send').addEventListener('click', sendToGitHub);
-$('gh-save').addEventListener('click', checkSetup);
-$('gh-forget').addEventListener('click', forgetToken);
+$('send').addEventListener('click', sendToServer);
+$('pw-signin').addEventListener('click', signIn);
+$('pw-signout').addEventListener('click', signOut);
+$('pw').addEventListener('keydown', e => { if (e.key === 'Enter') signIn(); });
 
 document.addEventListener('keydown', e => {
   if (e.target.closest('input, textarea, select, summary')) return;
@@ -559,7 +479,9 @@ document.addEventListener('keydown', e => {
 
 async function start() {
   buildChecklist();
+  await checkSession();
   renderSetup();
+  if (session.server && !session.signedIn) $('setup').open = true;
   if (!window.MediaRecorder || !navigator.mediaDevices) {
     setStudioState('This browser can’t record. Try Safari or Chrome, opened from the published site.', 'bad');
     $('btn-record').disabled = true;
@@ -568,9 +490,7 @@ async function start() {
     for (const draft of await db.all()) state.drafts.set(draft.id, draft);
   } catch (e) { /* private mode: takes just won't survive a reload */ }
   try {
-    state.published = setup.token
-      ? await repoIndex()
-      : await (await fetch('voice/index.json', { cache: 'no-cache' })).json();
+    state.published = await (await fetch('voice/index.json', { cache: 'no-cache' })).json();
   } catch (e) { /* nothing published yet, or opened off disk */ }
   render();
   if (state.drafts.size || Object.keys(state.published).length) nextMissingFromStart();

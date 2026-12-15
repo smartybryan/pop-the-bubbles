@@ -8,8 +8,8 @@
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
 
 <!-- Same version stamps as index.html: bump them together. -->
-<link rel="stylesheet" href="styles.css?v=20261025-4">
-<link rel="stylesheet" href="record.css?v=20261025-4">
+<link rel="stylesheet" href="styles.css?v=20261212">
+<link rel="stylesheet" href="record.css?v=20261212">
 </head>
 <body class="recorder">
 
@@ -20,36 +20,30 @@
 
 <main class="rec-main">
 
-  <!-- ============ GITHUB SETUP ============ -->
+  <!-- ============ SIGN IN TO SAVE ============ -->
   <details id="setup" class="rec-card setup">
-    <summary><span id="setup-status">GitHub: not set up</span></summary>
+    <summary><span id="setup-status">Saving: checking…</span></summary>
     <p>
-      Recordings are saved on this device until you send them. Sending commits
-      them to the repo in one go, and GitHub Pages republishes the game a minute
-      or two later.
+      Recordings are kept on this device until you save them. Saving sends
+      them to the game's server, and the game uses them the next time it's
+      opened.
     </p>
     <p>
-      To send, this page needs a <b>fine-grained personal access token</b>:
-      in GitHub, go to <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">Settings
-      → Developer settings → Fine-grained tokens → Generate new token</a>, choose
-      <b>Only select repositories</b> and pick this game's repo, then under
-      <b>Repository permissions</b> set <b>Contents</b> to <b>Read and write</b>.
-      Give it an expiry date. The token stays in this browser only.
+      Saving needs the recording password. Sign in once on each device; it
+      stays signed in for a year.
     </p>
-    <label class="rec-field">Repo <input id="gh-repo" placeholder="owner/repo" autocomplete="off" spellcheck="false"></label>
-    <label class="rec-field">Branch <input id="gh-branch" placeholder="main" autocomplete="off" spellcheck="false"></label>
-    <label class="rec-field">Token <input id="gh-token" type="password" placeholder="github_pat_…" autocomplete="off" spellcheck="false"></label>
+    <label class="rec-field">Password <input id="pw" type="password" autocomplete="current-password" spellcheck="false"></label>
     <div class="rec-row">
-      <button id="gh-save" class="small-btn">Save and check</button>
-      <button id="gh-forget" class="small-btn">Forget token</button>
+      <button id="pw-signin" class="small-btn">Sign in</button>
+      <button id="pw-signout" class="small-btn">Sign out</button>
     </div>
-    <p id="gh-message" class="rec-message"></p>
+    <p id="pw-message" class="rec-message"></p>
   </details>
 
   <!-- ============ PROGRESS + SEND ============ -->
   <section class="rec-card summary">
     <div id="summary-text" class="summary-text"></div>
-    <button id="send" class="big-btn" disabled>Send to GitHub</button>
+    <button id="send" class="big-btn" disabled>Save to the server</button>
     <p id="send-message" class="rec-message"></p>
   </section>
 
@@ -82,10 +76,10 @@
   <section id="checklist" class="checklist"></section>
 </main>
 
-<script src="audio.js?v=20261025-4"></script>
-<script src="phrases.js?v=20261025-4"></script>
+<script src="audio.js?v=20261212"></script>
+<script src="phrases.js?v=20261212"></script>
 <!-- LAME mp3 encoder (lamejs), LGPL; see vendor/lame-LICENSE.txt -->
-<script src="vendor/lame.min.js?v=20261025-4"></script>
-<script src="record.js?v=20261025-4"></script>
+<script src="vendor/lame.min.js?v=20261212"></script>
+<script src="record.js?v=20261212"></script>
 </body>
 </html>

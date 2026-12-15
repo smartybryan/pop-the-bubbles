@@ -5,9 +5,10 @@ Bubbles drift up from the bottom of the screen; tap them and they pop with a
 that goes down: a wrong bubble just wobbles and drifts on, and bubbles that
 reach the top float away.
 
-A static site with no build step: open `index.html` by double-clicking it, or
-serve the folder from GitHub Pages. Add it to a tablet's home screen and it runs
-full screen, without an address bar.
+A static site with no build step, plus a small Go server that hosts it on oyd
+and keeps the recorded voice (see **Server**). Opened by double-clicking
+`index.html`, the game still works, with the device voice. Add it to a
+tablet's home screen and it runs full screen, without an address bar.
 
 ## Playing
 
@@ -70,7 +71,7 @@ don't all have to be done at once: a sentence uses the recordings when every
 clip in it is recorded, and the device voice says it otherwise. Mixing the two
 mid-sentence would sound worse than either.
 
-**Recording.** Open **`record.html`** on the published site (there's a *Record
+**Recording.** Open **`record.html`** on the game's server (there's a *Record
 clips* link in the grown-up settings). It walks through the checklist one
 phrase at a time:
 
@@ -80,32 +81,25 @@ phrase at a time:
   top: whole prompts are said naturally; letters, numbers, words and the
   sentence starters ("Let's spell…", "Now find…") are said clearly and evenly,
   because the game joins them together.
-- The checklist below shows ○ not yet, ● a take waiting to send, and ✓ on
-  GitHub. Takes are kept on the device, so a session can stop and pick up later.
+- The checklist below shows ○ not yet, ● a take waiting to send, and ✓ saved
+  on the server. Takes are kept on the device, so a session can stop and pick
+  up later.
 
 Each take is cleaned up on the spot: mixed to mono, the silence trimmed off
 both ends, the speech leveled to the same loudness as every other clip, the
 edges faded so nothing clicks, and saved as a 64 kbps mp3 (about 8 KB a
 second). The whole set comes to around 1.5 MB.
 
-**Sending.** **Send to GitHub** commits every waiting take to the repo in a
-single commit (one Pages rebuild, not dozens), along with an updated
-`voice/index.json`. The game picks them up once GitHub Pages republishes,
-usually a minute or two later.
+**Saving.** **Save to the server** uploads every waiting take at once. The
+server writes the clips and an updated `voice/index.json` into its data
+folder, and the game uses them the next time it's opened. There's no
+rebuild to wait for.
 
-Sending needs a GitHub token, set up once per device under *GitHub* at the top
-of the recording page. Make a **fine-grained personal access token** (GitHub →
-Settings → Developer settings → Fine-grained tokens) with access to **only this
-repo**, **Contents: Read and write** and nothing else, and an expiry date. The
-token is kept in that browser only; anyone can open the recording page, but
-without a token it can't change anything. If a device goes missing, revoke the
-token on GitHub.
-
-**Two things to know:**
-
-- The repo is public, so the recordings are too.
-- The recording page commits straight to `main`. **Run `git pull` before
-  committing code changes**, or the push will be refused for being behind.
+Saving needs the recording password (`POP_PASSWORD` on the server). Sign in
+once per device at the top of the recording page; the device stays signed in
+for a year, and the password itself isn't kept in the browser. Anyone can open
+the recording page, but signed out it can't change anything. Changing the
+password signs every device out.
 
 **How the game plays them** (`voice.js`): at start-up it reads
 `voice/index.json` and decodes every clip listed there. A sentence is a list of
@@ -119,6 +113,31 @@ home-screen cache.
 Opened straight off disk (double-clicked), the game can't read `voice/` and
 uses the device voice for everything.
 
+## Server
+
+`main.go` and friends serve the game's files (built into the binary) and the
+recordings, from a data folder on disk:
+
+    POP_PASSWORD='pick-something' go run .     # then open http://localhost:8080
+
+| Setting | Flag | Environment | Default |
+| --- | --- | --- | --- |
+| Recording password | | `POP_PASSWORD` | required |
+| Listen address | `-addr` | `POP_ADDR` or `PORT` | `:8080` |
+| Data folder | `-data` | `POP_DATA` | `./data` |
+| Behind a reverse proxy | | `POP_TRUST_PROXY=true` | off |
+
+The data folder holds `voice/` (the clips and `index.json`) and `secret.key`
+(signs the sign-in cookie). On the first start, an empty data folder is filled
+with the clips in the repo's `voice/`, which are built into the binary. After
+that, the recordings live only on the server, so back up the data folder.
+
+It runs on oyd like puzzle-table and christmas-duck: `make deploy` builds a
+Linux binary, copies it over, and restarts it with `deploy/deploy.sh`, on
+`127.0.0.1:8082` behind HTTPS. See `deploy/DEPLOY.md` for first-time setup.
+
+    go test ./...
+
 ## Shipping a new version
 
 This works the same way as Color Me. Asset URLs carry a version stamp
@@ -128,7 +147,7 @@ file changes:
 
     sed -i '' 's|?v=[^"]*|?v=20261026|g' index.html record.html
 
-Recordings don't need this; they carry their own versions (see **Recorded
+Then `make deploy`. Recordings don't need this; they carry their own versions (see **Recorded
 voice**).
 
 The **↻** button (top right of the menu) gets the newest version even from a
@@ -146,7 +165,12 @@ fresh too.
     audio.js         Sound: unlock, tone, pop, boop, cheer, say -- shared
     celebrate.js     celebrate(): confetti, cheer, kind words -- shared
     record.html      the recording page (+ record.js, record.css)
-    voice/           the recordings, and index.json listing them
+    voice/           the starter recordings built into the server, and index.json
+    main.go          the server: settings and start-up
+    server.go        serves the game, the clips, sign-in and uploads
+    voice.go         the clips and index.json in the data folder
+    auth.go          the recording password and the sign-in cookie
+    deploy/          deploy.sh, the settings template and DEPLOY.md for oyd
     vendor/          lame.min.js, the mp3 encoder for the recording page
     manifest.json    name, colors and icons for a home-screen launch
     icon.svg         full-bleed icon art; the PNGs are rendered from it
